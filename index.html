@@ -32,6 +32,19 @@ pre{overflow:auto;padding:18px;background:var(--panel);font:13px/1.55 ui-monospa
 #status{padding:24px;color:var(--mute)}
 @media(max-width:820px){body{grid-template-columns:1fr;grid-template-rows:auto 70vh;height:auto}aside{border-right:0;border-bottom:1px solid var(--line)}}
 </style>
+<style>
+/* added: training panel */
+details.train{border:1px solid var(--line);border-radius:6px;padding:10px 12px;display:grid;gap:10px}
+details.train summary{cursor:pointer;font-weight:700}
+details.train p{margin:0;font-size:13px;color:var(--mute)}
+.drop{border:2px dashed var(--line);border-radius:6px;padding:14px;text-align:center;color:var(--mute);font-size:13px}
+.drop.over{border-color:var(--acc);color:var(--acc)}
+#tmsg{color:var(--ink)}.sw{display:inline-block;width:14px;height:14px;border-radius:50%;border:1px solid var(--line);vertical-align:middle;margin-right:3px}
+#lib{list-style:none;margin:0;padding:0;display:grid;gap:6px;font-size:13px}
+#lib li{display:flex;gap:8px;align-items:center;justify-content:space-between;border:1px solid var(--line);border-radius:6px;padding:6px 8px;overflow-wrap:anywhere}
+button.x{padding:2px 9px;flex:none}
+input[type=range]{width:100%;accent-color:var(--acc)}
+</style>
 </head>
 <body>
 <aside>
@@ -50,6 +63,22 @@ pre{overflow:auto;padding:18px;background:var(--panel);font:13px/1.55 ui-monospa
   <label>How many pages<input id="count" type="number" min="1" max="8" value="4"></label>
   <fieldset id="pages"><legend>Which pages</legend></fieldset>
   <label style="font-weight:400;display:flex;gap:8px"><input id="js" type="checkbox" checked> Include JavaScript</label>
+  <details class="train" id="train">
+    <summary>Train the generator</summary>
+    <p>Add the HTML, CSS and JS files of a website you like. The generator studies its colours, corners, width, fonts, hero and menu style, section order, headline and scripts, then remixes them into new layouts. Files stay in your browser.</p>
+    <label>What type of website are these files?
+      <select id="ttype"><option value="company">Company</option><option value="ecommerce">E-commerce</option><option value="hobby">Hobby</option><option value="information">Information</option><option value="any">Any type (style only)</option></select>
+    </label>
+    <div class="drop" id="drop">Drop .html, .css and .js files here</div>
+    <button id="trainbtn" disabled>Upload files &amp; train</button>
+    <input id="tfiles" type="file" accept=".html,.htm,.css,.js" multiple hidden>
+    <p id="tmsg" role="status" aria-live="polite">Select all the files of one website together. Repeat for more examples.</p>
+    <label style="font-weight:400;display:flex;gap:8px"><input id="useL" type="checkbox" checked> Use what it learned</label>
+    <label>How closely to follow it: <output id="sv">70%</output><input id="strength" type="range" min="0" max="100" value="70"></label>
+    <p>Tip: set Mood to &ldquo;any&rdquo; so corners, fonts and light/dark can be reused too.</p>
+    <ul id="lib"></ul>
+    <button id="forget" class="ghost" hidden>Forget all training</button>
+  </details>
   <div class="btns"><button id="prev" class="ghost">Back</button><button id="gen" disabled>Generate</button></div>
   <small id="seedinfo" style="color:var(--mute)"></small>
 </aside>
@@ -135,6 +164,88 @@ function zip(files){ // small store-only zip writer, so the whole site downloads
   end.setUint32(0,0x06054b50,true);end.setUint16(8,cnt,true);end.setUint16(10,cnt,true);end.setUint32(12,cen.reduce((s,p)=>s+p.byteLength,0),true);end.setUint32(16,off,true);
   return new Blob([...parts,...cen,end.buffer],{type:"application/zip"})}
 boot().catch(e=>$("view").innerHTML=`<div id="status">Could not start Python: ${e.message}. Open this page through a web server (GitHub Pages), not as a local file, and make sure the newest layout_engine.py is uploaded next to index.html.</div>`);
+</script>
+<script>
+/* added: training. It hooks into the page above without changing it. */
+(()=>{
+const KEY="layoutforge.learned.v1",OKFILE=/\.(html?|css|js)$/i;
+const SITE_NAMES={company:"Company",ecommerce:"E-commerce",hobby:"Hobby",information:"Information",any:"Any type"};
+let LEARN={},analyze=null;try{LEARN=JSON.parse(localStorage.getItem(KEY))||{}}catch(e){}
+const saveL=()=>{try{localStorage.setItem(KEY,JSON.stringify(LEARN));return true}catch(e){return false}};
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const tmsg=h=>{$("tmsg").innerHTML=h};
+const redo=()=>{if(history[pos])make(history[pos].seed)};
+
+function renderLib(){
+  const rows=Object.entries(LEARN).flatMap(([t,a])=>a.map(s=>[t,s]));
+  $("lib").innerHTML=rows.length?rows.map(([t,s])=>`<li><span><strong>${esc(SITE_NAMES[t]||t)}</strong> · ${esc(s.name)}</span><button class="ghost x" data-t="${esc(t)}" data-id="${esc(s.id)}" aria-label="Remove ${esc(s.name)}">✕</button></li>`).join(""):'<li style="color:var(--mute)">Nothing learned yet.</li>';
+  $("forget").hidden=!rows.length;
+  document.querySelectorAll("#lib .x").forEach(b=>b.onclick=()=>{
+    LEARN[b.dataset.t]=(LEARN[b.dataset.t]||[]).filter(s=>s.id!==b.dataset.id);if(!LEARN[b.dataset.t].length)delete LEARN[b.dataset.t];
+    saveL();renderLib();redo()})}
+function describe(r){
+  const p=r.profile,bits=[];
+  if(r.swatches.length)bits.push("colours "+r.swatches.map(c=>`<span class="sw" style="background:${c}"></span>`).join("")+(p.dark===true?"(dark)":p.dark===false?"(light)":""));
+  if(p.radius!==undefined)bits.push(`corners ${p.radius}px`);
+  if(p.width)bits.push(`width ${p.width}px`);
+  if(p.font)bits.push("heading font "+esc(p.font.split(",")[0].replace(/["']/g,"")));
+  if(p.hero)bits.push(`${p.hero} hero`);
+  if(p.nav)bits.push(`${p.nav} menu`);
+  if(p.order)bits.push("sections: "+p.order.join(" → "));
+  if(p.headline)bits.push("headline");
+  if(p.js)bits.push("scripts: "+p.js.join(", "));
+  return bits.join(" · ")}
+async function train(list){
+  const all=[...list],files=all.filter(f=>OKFILE.test(f.name)&&f.size<=2e6),skipped=all.length-files.length;
+  if(!files.length){tmsg("Please choose .html, .css or .js files (up to 2 MB each).");return}
+  if(!analyze){tmsg("Python is still loading, or layout_engine.py is an older version. Try again in a moment.");return}
+  tmsg("Learning…");
+  const data={};
+  for(const f of files){let n=f.name;while(n in data)n="_"+n;data[n]=await f.text()}
+  const site=$("ttype").value;let res;
+  try{res=JSON.parse(analyze(JSON.stringify(data),site))}catch(e){tmsg("Could not read those files: "+esc(e.message));return}
+  if(!Object.keys(res.profile).length){tmsg("Found nothing to learn in those files. Include at least one HTML or CSS file with styles.");return}
+  const names=Object.keys(data),name=names.slice(0,3).join(", ")+(names.length>3?` +${names.length-3} more`:"");
+  (LEARN[site]=LEARN[site]||[]).push({id:Date.now().toString(36)+Math.random().toString(36).slice(2,6),name,profile:res.profile});
+  LEARN[site]=LEARN[site].slice(-12); // keep the 12 newest examples per type
+  const saved=saveL();renderLib();$("useL").checked=true;
+  tmsg(`Learned from ${names.length} file${names.length>1?"s":""} as <strong>${esc(SITE_NAMES[site])}</strong>: ${describe(res)}.${skipped?` Skipped ${skipped} unsupported file${skipped>1?"s":""}.`:""}${saved?"":" (Could not save in this browser, so it will be forgotten on reload.)"}`);
+  if(site==="any"||site===$("site").value)make()}
+
+// generation: same steps as the page's own make(), plus the learned profiles; falls back to plain generation on any problem
+make=function(seed){
+  const pages=boxes().filter(b=>b.checked).map(b=>b.value);
+  seed=seed??Math.floor(Math.random()*2**31);
+  const site=$("site").value,learned=$("useL").checked?[...(LEARN[site]||[]),...(LEARN.any||[])].map(s=>s.profile):[];
+  const base=[seed,$("topic").value,$("mood").value,$("level").value,py.toPy(pages),$("js").checked,site];
+  let out;
+  try{out=JSON.parse(gen(...base,JSON.stringify(learned),+$("strength").value))}
+  catch(e){console.warn("Generating without training:",e);out=JSON.parse(gen(...base));
+    if(learned.length)tmsg("Training could not be applied, so this layout was made without it. Make sure the newest layout_engine.py is uploaded.")}
+  history=history.slice(0,pos+1);history.push(out);pos=history.length-1;
+  if(!out.pages.includes(cur))cur="index.html";show()};
+const _show=show;
+show=function(){_show();const d=history[pos];
+  if(d&&d.learned&&d.learned.length)$("seedinfo").textContent+=" · trained: "+d.learned.join(", ")};
+
+$("site").addEventListener("change",()=>{$("ttype").value=$("site").value});
+$("trainbtn").onclick=()=>$("tfiles").click();
+$("tfiles").onchange=async e=>{await train(e.target.files);e.target.value=""};
+const dz=$("drop");
+["dragenter","dragover"].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault();dz.classList.add("over")}));
+["dragleave","drop"].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault();dz.classList.remove("over")}));
+dz.addEventListener("drop",e=>train(e.dataTransfer.files));
+$("forget").onclick=()=>{if(confirm("Forget everything the generator learned from your files?")){LEARN={};saveL();renderLib();tmsg("Training cleared.");redo()}};
+$("strength").oninput=()=>{$("sv").textContent=$("strength").value+"%"};
+$("strength").onchange=$("useL").onchange=redo;
+renderLib();
+
+// wait until Python has started, then switch training on
+let tries=0;const wait=setInterval(()=>{
+  if(typeof gen!=="undefined"&&gen){clearInterval(wait);analyze=py.globals.get("analyze")||null;$("trainbtn").disabled=!analyze;
+    if(!analyze)tmsg("Training needs the newest layout_engine.py. Generating works without it.")}
+  else if(++tries>1200)clearInterval(wait)},250);
+})();
 </script>
 </body>
 </html>
