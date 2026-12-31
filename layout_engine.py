@@ -1,7 +1,13 @@
 """Layout engine: runs in the browser through Pyodide (Python compiled to WebAssembly).
 Every integer seed produces a different, valid website layout -> effectively infinite layouts."""
+import colorsys
+import html as _html
 import json
+import math
 import random
+import re
+from collections import Counter
+from html.parser import HTMLParser
 
 MOODS = {
     "any": dict(dark=None, radius=(4, 28), fonts=None),
@@ -45,17 +51,24 @@ QUOTES = [
 ]
 
 
-def _palette(r, dark):
+def _palette(r, dark, L=None):
+    L = L or {}
     h = r.randint(0, 359)
     if dark is None:
         dark = r.random() < 0.4
-    h2 = (h + r.choice([30, 150, 180, 210])) % 360
+    off = r.choice([30, 150, 180, 210])
+    h = L.get("hue", h)  # learned values replace the random ones, but the random draws above still happen
+    dark = L.get("dark", dark)
+    h2 = L.get("hue2", (h + off) % 360)
+    s = L.get("sat")
     if dark:
+        sd = s or 80
         return dict(bg=f"hsl({h},30%,8%)", surface=f"hsl({h},25%,14%)", text=f"hsl({h},20%,94%)",
-                    muted=f"hsl({h},12%,66%)", a=f"hsl({h},80%,62%)", b=f"hsl({h2},80%,62%)",
+                    muted=f"hsl({h},12%,66%)", a=f"hsl({h},{sd}%,62%)", b=f"hsl({h2},{sd}%,62%)",
                     on_a=f"hsl({h},40%,8%)", line=f"hsl({h},20%,22%)")
+    la = 34 if ("hue" in L and 40 <= h <= 100) else 40  # yellows need to be darker to keep white text readable
     return dict(bg=f"hsl({h},40%,97%)", surface="#ffffff", text=f"hsl({h},40%,12%)",
-                muted=f"hsl({h},12%,38%)", a=f"hsl({h},72%,40%)", b=f"hsl({h2},78%,52%)",
+                muted=f"hsl({h},12%,38%)", a=f"hsl({h},{s or 72}%,{la}%)", b=f"hsl({h2},{(s + 6) if s else 78}%,52%)",
                 on_a="#ffffff", line=f"hsl({h},25%,86%)")
 
 
@@ -80,15 +93,19 @@ def _pricing(r):
     return f'<section class="sec" id="pricing"><div class="wrap"><h2>Simple pricing</h2><div class="grid p3">{cards}</div></div></section>'
 
 
-def _css(r, p, mood, js):
+def _css(r, p, mood, js, L=None):
+    L = L or {}
     lo, hi = mood["radius"]
     rad = r.randint(lo, hi)
+    rad = L.get("radius", rad)
     width = r.choice([1040, 1120, 1200])
+    width = L.get("width", width)
     pad = r.choice([64, 88, 112])
     if mood["fonts"] is not None:
         hf = HEADING_FONTS[r.choice(mood["fonts"])]
     else:
         hf = r.choice(HEADING_FONTS)
+    hf = L.get("font", hf)
     hero_bg = r.choice([
         f"linear-gradient(135deg,{p['a']},{p['b']})",
         f"radial-gradient(circle at 80% 0%,{p['b']}33,transparent 55%),{p['bg']}",
@@ -332,8 +349,9 @@ def _pick(recipe, level):
     return out
 
 
-def _nav(r, brand, js, keys, cur, fname, ty):
+def _nav(r, brand, js, keys, cur, fname, ty, L=None):
     style = r.choice(["split", "center"])
+    style = (L or {}).get("nav", style)
     shown = [k for k in keys if not (ty == "ecommerce" and k == "cart")]
     links = "".join(f'<a href="{fname(k)}"' + (' class="on" aria-current="page"' if k == cur else "") + f'>{LABELS[k]}</a>' for k in shown)
     lab = COPY[ty]["nav"] if ty != "ecommerce" else ("Cart" if "cart" in keys else "Shop now")
@@ -343,13 +361,16 @@ def _nav(r, brand, js, keys, cur, fname, ty):
             f'<nav class="links">{links}<a class="btn small" href="#nav">{lab}{badge}</a></nav>{btn}</div></header>')
 
 
-def _hero(r, topic, ty):
+def _hero(r, topic, ty, L=None):
+    L = L or {}
     c = COPY[ty]
     v = r.choice(["center", "split", "left"])
+    v = L.get("hero", v)
     search = ('<form class="search" role="search" onsubmit="return false"><input type="search" placeholder="Search articles" aria-label="Search articles"></form>'
               if ty == "information" else "")
     cta = f'{search}<div class="row"><a class="btn" href="#go1">{c["b1"]}</a><a class="btn ghost" href="#go2">{c["b2"]}</a></div>'
     h, sub = r.choice(c["heads"]).format(t=topic), r.choice(c["subs"])
+    h, sub = L.get("headline", h), L.get("sub", sub)  # learned text is already HTML-escaped
     if v == "split":
         return (f'<section class="hero hero-split" id="top"><div class="wrap two"><div><h1>{h}</h1><p class="lead">{sub}</p>{cta}</div>'
                 f'<div class="visual" aria-hidden="true"><span></span><span></span><span></span></div></div></section>')
@@ -506,8 +527,371 @@ tg.onclick=()=>{const on=document.documentElement.classList.toggle('inv');try{lo
 """
 
 
-def _js(level):
-    return JS_BASE + (JS_MID if level != "easy" else "") + (JS_HARD if level == "hard" else "")
+# small pieces of JS_HARD that learned examples can switch on at lower levels
+SNIP_TOP = JS_HARD[:JS_HARD.index("document.querySelectorAll('.contact-form')")]
+SNIP_THEME = JS_HARD[JS_HARD.index("const tg="):]
+
+
+def _js(level, L=None):
+    out = JS_BASE + (JS_MID if level != "easy" else "") + (JS_HARD if level == "hard" else "")
+    feats = (L or {}).get("js", [])
+    if level == "easy" and ("reveal" in feats or "smooth" in feats):
+        out += JS_MID
+    if level != "hard":
+        out += (SNIP_TOP if "backtotop" in feats else "") + (SNIP_THEME if "theme" in feats else "")
+    return out
+
+
+# ---------------------------------------------------------------------------------------------
+# Training. The person uploads the HTML/CSS/JS of a website they like; analyze() reads the files and
+# returns a small style profile (colours, corners, width, heading font, hero layout, nav style, section
+# order, headline, JS features). The page keeps these profiles in the browser; generate() then remixes
+# them with the seed. Nothing is uploaded anywhere.
+# ---------------------------------------------------------------------------------------------
+_BLOCKS = {"header", "nav", "section", "footer", "aside"}
+_DIV_KW = r"hero|banner|feature|pric|testimon|gallery|portfolio|faq|contact|team|stats?|cta|product|categor|promo|blog|about|process|timeline|newsletter|services?"
+_RULES = [  # (section the engine knows, pattern looked for in a block's classes, ids and headings); first match wins
+    ("products", r"product|\bshop\b|catalog|\bstore\b|add to cart|best.?sellers?"),
+    ("pricing", r"pric|\bplans?\b|\btiers?\b"),
+    ("testimonials", r"testimon|review|praise|customers? say|what (people|clients|customers)"),
+    ("faq", r"faq|accordion|questions"),
+    ("contact", r"contact|get in touch|reach us"),
+    ("team", r"\bteam\b|\bstaff\b|our people"),
+    ("stats", r"\bstats?\b|statrow|counter|metric|kpi|by the numbers"),
+    ("cart", r"\bcart\b|basket|checkout"),
+    ("categories", r"categor|collections?\b"),
+    ("promo", r"promo|\bsale\b|discount"),
+    ("process", r"process|how it works|\bsteps?\b|workflow"),
+    ("journey", r"timeline|journey|history|milestone"),
+    ("story", r"\babout\b|\bstory\b|mission|who we are"),
+    ("guide", r"\btoc\b|table of contents|on this page|\bguide\b"),
+    ("gear", r"\bgear\b|\bkit\b|\btools?\b|equipment"),
+    ("topics", r"\btopics?\b|browse by"),
+    ("blog", r"\bblog\b|\bposts?\b|\bnews\b|latest|journal|articles?\b"),
+    ("gallery", r"gallery|portfolio|\bwork\b|projects?\b|showcase|case stud"),
+    ("cta", r"\bcta\b|call.to.action|sign ?up|subscribe|newsletter|get started|\bjoin\b|ready to"),
+    ("features", r"feature|benefit|service|\bwhy\b|offer|perk|what we do"),
+]
+_FIT = {"gallery": ("gallery", "showcase"), "blog": ("blog", "articles")}  # same idea, different name per site type
+
+
+class _Scan(HTMLParser):
+    """Walks one HTML page and keeps its top-level blocks (header, sections, footer), plus inline CSS and JS."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.blocks, self.css, self.js = [], [], []
+        self.cur, self.nest, self.raw = None, 0, None
+        self.cap, self.buf, self.want_p = None, [], False
+        self.h1 = self.p = None
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: (v or "") for k, v in attrs}
+        if tag in ("style", "script"):
+            self.raw = tag
+            return
+        if a.get("style"):
+            self.css.append("x{" + a["style"] + "}")
+        ident = (a.get("class", "") + " " + a.get("id", "")).lower()
+        if tag == "h2":
+            self.want_p = False
+        if tag in ("h1", "h2", "h3") or (tag == "p" and self.want_p and not self.cap):
+            self.cap, self.buf = tag, []
+        if self.cur is None:
+            if tag in _BLOCKS or (tag == "div" and re.search(_DIV_KW, ident)):
+                self.cur = dict(tag=tag, own=f"{tag} {ident}", deep=[], heads=[], tags=Counter(), h1="")
+                self.nest = 1
+            return
+        if tag == self.cur["tag"]:
+            self.nest += 1
+        self.cur["tags"][tag] += 1
+        if tag == "input" and a.get("type") == "email":
+            self.cur["tags"]["email"] += 1
+        if ident.strip():
+            self.cur["deep"].append(ident)
+
+    def handle_endtag(self, tag):
+        if self.raw == tag:
+            self.raw = None
+            return
+        if self.cap and tag == self.cap:
+            text = re.sub(r"\s+", " ", "".join(self.buf)).strip()
+            self.cap = None
+            if tag == "h1":
+                if self.h1 is None and text:
+                    self.h1, self.want_p = text, True
+                if self.cur is not None and text:
+                    self.cur["h1"] = text
+            elif tag == "p":
+                self.want_p = False
+                if self.p is None and text:
+                    self.p = text
+            if self.cur is not None and tag != "p" and text:
+                self.cur["heads"].append(text.lower())
+        if self.cur is not None and tag == self.cur["tag"]:
+            self.nest -= 1
+            if self.nest == 0:
+                self.blocks.append(self.cur)
+                self.cur = None
+
+    def handle_data(self, d):
+        if self.raw == "style":
+            self.css.append(d)
+        elif self.raw == "script":
+            self.js.append(d)
+        elif self.cap:
+            self.buf.append(d)
+
+
+def _read_page(text):
+    s = _Scan()
+    try:
+        s.feed(text)
+        s.close()
+    except Exception:
+        pass
+    if s.cur is not None:
+        s.blocks.append(s.cur)
+    return s
+
+
+def _colors(bodies):
+    """Every colour used in declarations, as (hue 0-360, saturation %, lightness %)."""
+    out = []
+    for m in re.finditer(r"#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b", bodies):
+        h = m.group(1)
+        h = "".join(c * 2 for c in h) if len(h) == 3 else h
+        hh, ll, ss = colorsys.rgb_to_hls(*(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4)))
+        out.append((hh * 360, ss * 100, ll * 100))
+    for m in re.finditer(r"rgba?\(\s*(\d{1,3})\s*[, ]\s*(\d{1,3})\s*[, ]\s*(\d{1,3})", bodies):
+        hh, ll, ss = colorsys.rgb_to_hls(*(min(255, int(v)) / 255 for v in m.groups()))
+        out.append((hh * 360, ss * 100, ll * 100))
+    for m in re.finditer(r"hsla?\(\s*(-?[\d.]+)(?:deg)?\s*[, ]\s*([\d.]+)%\s*[, ]\s*([\d.]+)%", bodies):
+        out.append((float(m.group(1)) % 360, float(m.group(2)), float(m.group(3))))
+    return out
+
+
+def _circ_mean(hues):
+    return round(math.degrees(math.atan2(sum(math.sin(math.radians(h)) for h in hues),
+                                         sum(math.cos(math.radians(h)) for h in hues))) % 360)
+
+
+def _page_is_dark(css):
+    for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
+        if any(x.strip() in ("body", "html", ":root") for x in sel.split(",")):
+            m = re.search(r"(?:^|;)\s*(?:background(?:-color)?|--(?:bg|background|body-bg)[\w-]*)\s*:\s*([^;]+)", body)
+            c = _colors(m.group(1)) if m else []
+            if c:
+                return c[0][2] < 40
+    return None
+
+
+def _rules_for(css, classes):
+    """Declarations of every rule whose selector uses one of the classes or ids, spaces removed."""
+    out = []
+    for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
+        if any(re.search(r"[.#]" + re.escape(c) + r"(?![\w-])", sel) for c in classes):
+            out.append(re.sub(r"\s+", "", body.lower()))
+    return ";".join(out)
+
+
+def _clean_font(stack):
+    s = re.sub(r"!important", "", stack, flags=re.I).strip().rstrip(";")
+    if not s or len(s) > 140 or re.search(r"[{}<>;\\]|url\(|var\(|inherit|initial|unset", s, re.I):
+        return None
+    if not re.search(r"serif|monospace|system-ui|cursive|fantasy", s, re.I):
+        s += ", sans-serif"
+    return s
+
+
+def _fonts(css):
+    heading = body_font = None
+    for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
+        m = re.search(r"font-family\s*:\s*([^;]+)", body)
+        f = _clean_font(m.group(1)) if m else None
+        if not f:
+            continue
+        if re.search(r"(^|[\s,.#>])(h[1-3]|[\w-]*(heading|title|brand|logo)[\w-]*)(?![\w-])", sel.strip(), re.I):
+            heading = heading or f
+        elif any(x.strip() in ("body", "html", ":root") for x in sel.split(",")):
+            body_font = body_font or f
+    return heading or body_font
+
+
+def _concept(b):
+    own = b["own"] + " " + " ".join(b["heads"])
+    deep = " ".join(b["deep"])[:600]
+    for text in (own, deep):
+        for key, pat in _RULES:
+            if re.search(pat, text):
+                return key
+    t = b["tags"]
+    if t["details"] >= 2:
+        return "faq"
+    if t["blockquote"]:
+        return "testimonials"
+    if t["textarea"]:
+        return "contact"
+    if t["form"] and t["email"]:
+        return "cta"
+    if t["table"]:
+        return "cart"
+    if t["article"] >= 3:
+        return "blog"
+    if t["img"] >= 6:
+        return "gallery"
+    if t["h3"] >= 3:
+        return "features"
+    return None
+
+
+def _hero_variant(b, css):
+    t, cls = b["tags"], b["own"].split()[1:]
+    rules = _rules_for(css, cls)
+    if t["img"] or t["picture"] or t["video"] or re.search(r"grid-template-columns:(repeat\(2|1fr1fr|1\.\d+fr)", rules):
+        return "split"
+    if re.search(r"cent(er|re)", b["own"]) or "text-align:center" in rules:
+        return "center"
+    return "left"
+
+
+def _layout(scan, css, site):
+    order, hero, nav = [], None, None
+    for i, b in enumerate(scan.blocks):
+        own = b["own"]
+        is_hero = bool(re.search(r"hero|masthead|jumbotron|splash|banner", own)) or (hero is None and b["h1"] and i < 3 and b["tag"] != "footer")
+        if b["tag"] in ("header", "nav") and not is_hero:
+            if nav is None:
+                nav = "center" if (re.search(r"cent(er|re)", own) or "justify-content:center" in _rules_for(css, own.split()[1:])) else "split"
+            continue
+        if b["tag"] == "footer":
+            continue
+        if is_hero and hero is None:
+            hero = _hero_variant(b, css)
+            continue
+        if site in RECIPES:
+            c = _concept(b)
+            home = RECIPES[site]["home"]
+            key = next((k for k in _FIT.get(c, (c,)) if k in home and k not in ("hero", "cta")), None)
+            if key and key not in order:
+                order.append(key)
+    return order, hero, nav
+
+
+def _js_features(js, css):
+    checks = dict(
+        smooth=(js + css, r"scrollIntoView|scroll-behavior|behavior\s*:\s*['\"]smooth"),
+        reveal=(js, r"IntersectionObserver"),
+        backtotop=(js, r"scrollTo\s*\(|scrollTop\s*=|pageYOffset|scrollY"),
+        theme=(js, r"prefers-color-scheme|dark-?mode|theme|classList\.toggle\(\s*['\"](dark|light|inv)"),
+        menu=(js, r"hamburger|menu|nav-?toggle"),
+        form=(js, r"addEventListener\(\s*['\"]submit|checkValidity|onsubmit"),
+        storage=(js, r"localStorage|sessionStorage"),
+    )
+    return [k for k, (text, pat) in checks.items() if text and re.search(pat, text, re.I)]
+
+
+def _clip(text, lo, hi):
+    text = (text or "").strip()
+    return _html.escape(text, quote=False) if lo <= len(text) <= hi else None
+
+
+def analyze(files_json, site="company"):
+    """files_json: {file name: text}. Returns JSON {profile, swatches, files, pages} describing the style of those files."""
+    files = json.loads(files_json)
+    site = site if (site in RECIPES or site == "any") else "company"
+    scans = {n: _read_page(t) for n, t in files.items() if re.search(r"\.html?$", n, re.I)}
+    css_parts = [t for n, t in files.items() if n.lower().endswith(".css")]
+    js_parts = [t for n, t in files.items() if n.lower().endswith(".js")]
+    for sc in scans.values():
+        css_parts += sc.css
+        js_parts += sc.js
+    css = re.sub(r"/\*.*?\*/", "", "\n".join(css_parts), flags=re.S)
+    js = "\n".join(js_parts)
+    bodies = " ".join(re.findall(r"\{([^{}]*)\}", css))
+    prof = {}
+
+    cols = _colors(bodies)
+    vivid = [c for c in cols if c[1] >= 28 and 14 <= c[2] <= 82]
+    if vivid:
+        buckets = Counter(int(c[0] // 30) % 12 for c in vivid)
+        b1 = buckets.most_common(1)[0][0]
+        main = [c for c in vivid if int(c[0] // 30) % 12 == b1]
+        prof["hue"] = _circ_mean([c[0] for c in main])
+        prof["sat"] = max(40, min(90, int(sorted(c[1] for c in main)[len(main) // 2])))
+        for bk, _n in buckets.most_common():
+            if min((bk - b1) % 12, (b1 - bk) % 12) >= 2:
+                prof["hue2"] = _circ_mean([c[0] for c in vivid if int(c[0] // 30) % 12 == bk])
+                break
+    dark = _page_is_dark(css)
+    if dark is not None:
+        prof["dark"] = dark
+
+    rad = []
+    for v, u in re.findall(r"border-radius\s*:\s*([\d.]+)(px|rem|em|%)?", bodies):
+        x = float(v) * (16 if u in ("rem", "em") else 1)
+        if u != "%" and 0 <= x < 40:
+            rad.append(x)
+    if rad:
+        prof["radius"] = int(sorted(rad)[len(rad) // 2])
+    widths = [int(w) for w in re.findall(r"max-width\s*:\s*(\d{3,4})px", bodies) if 880 <= int(w) <= 1500]
+    if widths:
+        prof["width"] = Counter(widths).most_common(1)[0][0]
+    font = _fonts(css)
+    if font:
+        prof["font"] = font
+
+    home = next((n for n in scans if n.lower() in ("index.html", "index.htm", "home.html")), next(iter(scans), None))
+    if home:
+        sc = scans[home]
+        order, hero, nav = _layout(sc, css, site)
+        if hero:
+            prof["hero"] = hero
+        if nav:
+            prof["nav"] = nav
+        if len(order) >= 2:
+            prof["order"] = order
+        if site != "any":  # copy is only reused for the site type it was written for
+            h, sub = _clip(sc.h1, 8, 90), _clip(sc.p, 15, 150)
+            if h:
+                prof["headline"] = h
+            if sub:
+                prof["sub"] = sub
+    feats = _js_features(js, css)
+    if feats:
+        prof["js"] = feats
+
+    sw = []
+    if "hue" in prof:
+        s = prof.get("sat", 72)
+        sw = [f"hsl({prof['hue']},{s}%,45%)"]
+        if "hue2" in prof:
+            sw.append(f"hsl({prof['hue2']},{s}%,50%)")
+        sw.append(f"hsl({prof['hue']},30%,8%)" if prof.get("dark") else f"hsl({prof['hue']},40%,96%)")
+    return json.dumps(dict(profile=prof, swatches=sw, files=len(files), pages=len(scans)))
+
+
+_GROUPS = [("colours", ("hue", "hue2", "sat", "dark")), ("corners and width", ("radius", "width")), ("heading font", ("font",)),
+           ("hero layout", ("hero",)), ("navigation", ("nav",)), ("section order", ("order",)), ("headline", ("headline", "sub")),
+           ("scripts", ("js",))]
+
+
+def _resolve(samples, strength, lr):
+    """Chooses, for this seed, which learned traits to reuse. Each trait group is taken from a random example,
+    so several examples get remixed; strength (0-100) is the chance that a group is used at all."""
+    out = {}
+    try:
+        p = max(0.0, min(1.0, float(strength) / 100))
+    except (TypeError, ValueError):
+        p = 0.7
+    for name, keys in _GROUPS:
+        pool = [s for s in samples if any(k in s for k in keys)]
+        if not pool or lr.random() >= p:
+            continue
+        pick = lr.choice(pool)
+        out.update({k: pick[k] for k in keys if k in pick})
+        out.setdefault("_used", []).append(name)
+    return out
 
 
 def meta():
@@ -515,7 +899,7 @@ def meta():
     return json.dumps({t: dict(pages=[[k, LABELS[k]] for k in rec], defaults=DEFAULTS[t]) for t, rec in RECIPES.items()})
 
 
-def generate(seed, topic="your business", mood="any", level="medium", pages=None, js=True, site="company"):
+def generate(seed, topic="your business", mood="any", level="medium", pages=None, js=True, site="company", learned="[]", strength=70):
     """Returns JSON with every page of a multi-page site (files = real files, previews = single-file versions)."""
     seed = int(seed)
     r = random.Random(seed)
@@ -523,6 +907,15 @@ def generate(seed, topic="your business", mood="any", level="medium", pages=None
     recipes = RECIPES[site]
     topic = (topic or "your business").strip()
     m = MOODS.get(mood, MOODS["any"])
+    try:
+        samples = json.loads(learned) if isinstance(learned, str) else (learned or [])
+        samples = [x for x in samples if isinstance(x, dict)]
+        L = _resolve(samples, strength, random.Random(seed * 7919 + 17))  # own random stream: untrained output never changes
+    except Exception:  # damaged training data: generate as if untrained
+        L = {}
+    if m is not MOODS["any"]:  # an explicit mood keeps its own corners, fonts and light/dark choice
+        for k in ("dark", "radius", "font"):
+            L.pop(k, None)
     keys = ["home"] + [k for k in recipes if k != "home" and k in (pages or [])]
     fname = lambda k: "index.html" if k == "home" else k + ".html"
     D = lambda *ks: next((fname(k) for k in ks if k in keys), "index.html")
@@ -534,9 +927,9 @@ def generate(seed, topic="your business", mood="any", level="medium", pages=None
         "information": ("index.html#cta", D("articles"), D("guides", "topics")),
     }[site]
     brand = (r.choice(PREFIX) + r.choice(COPY[site]["suf"])).capitalize()
-    css = _css(r, _palette(r, m["dark"]), m, js) + EXTRA_CSS + EXTRA_CSS2
-    script = _js(level) if js else ""
-    build = dict(hero=lambda: _hero(r, topic, site), features=lambda: _features(r, site), stats=lambda: _stats(r, site),
+    css = _css(r, _palette(r, m["dark"], L), m, js, L) + EXTRA_CSS + EXTRA_CSS2
+    script = _js(level, L) if js else ""
+    build = dict(hero=lambda: _hero(r, topic, site, L), features=lambda: _features(r, site), stats=lambda: _stats(r, site),
                  gallery=lambda: _gallery(r), testimonials=lambda: _testimonials(r), pricing=lambda: _pricing(r), cta=lambda: _cta(site),
                  head=lambda: _head(k), story=lambda: _story(r, topic, brand), team=lambda: _team(r), process=_process,
                  faq=lambda: _faq(r), blog=lambda: _blog(r, site, topic), contact=lambda: _contact(brand),
@@ -551,8 +944,11 @@ def generate(seed, topic="your business", mood="any", level="medium", pages=None
             tail = ["cta"] if secs[-1] == "cta" else []
             mid = secs[1:len(secs) - len(tail)]
             r.shuffle(mid)
+            if L.get("order"):  # sections the learned site showed go in its order, the rest follow
+                o = L["order"]
+                mid.sort(key=lambda s: o.index(s) if s in o else len(o))
             secs = secs[:1] + mid + tail
-        body = "\n".join([_nav(r, brand, js, keys, k, fname, site)] + [build[s]() for s in secs] + [_footer(brand, keys, fname)])
+        body = "\n".join([_nav(r, brand, js, keys, k, fname, site, L)] + [build[s]() for s in secs] + [_footer(brand, keys, fname)])
         for token, dest in (("#nav", nav), ("#go1", go1), ("#go2", go2), ("#cta", go1), ("#contact", D("contact", "pricing")),
                             ("#cart", P("cart")), ("#product", P("product"))):
             body = body.replace(f'href="{token}"', f'href="{dest}"')
@@ -565,4 +961,4 @@ def generate(seed, topic="your business", mood="any", level="medium", pages=None
     files["style.css"] = css
     if js:
         files["script.js"] = script
-    return json.dumps(dict(seed=seed, brand=brand, pages=[fname(k) for k in keys], files=files, previews=previews))
+    return json.dumps(dict(seed=seed, brand=brand, pages=[fname(k) for k in keys], files=files, previews=previews, learned=L.get("_used", [])))
